@@ -1,0 +1,448 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: exec-plan --plan PLAN [--effort low|medium|high|xhigh] [options]
+
+Runs Codex in a loop. Each iteration asks Codex to work on the next unfinished
+milestone in the provided plan, update the plan status, and commit the completed
+milestone. The loop stops when Codex reports that the plan is done.
+
+Options:
+  --plan PLAN           Required. Plan file path or inline plan text.
+  --effort EFFORT       Optional Codex reasoning effort: low, medium, high, xhigh.
+  --max N               Max iterations. Default: 50.
+  --codex BIN           Codex binary. Default: codex.
+  --sandbox MODE        Main-work sandbox: read-only, workspace-write, danger-full-access.
+                        Default: workspace-write.
+  --caffeinate          Prevent system sleep while the loop is running (macOS).
+  --show-next           Print the next milestone and exit without doing work.
+  --dangerously-bypass-approvals-and-sandbox
+                        Pass Codex's documented bypass flag for externally
+                        sandboxed unattended runs.
+  -h, --help            Show this help.
+USAGE
+}
+
+invocation_dir="$PWD"
+plan=""
+effort=""
+max_iterations=50
+codex_bin="${CODEX_BIN:-codex}"
+caffeinate_enabled=false
+show_next=false
+main_sandbox="workspace-write"
+bypass_approvals_and_sandbox=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --plan)
+      plan="${2:-}"
+      shift 2
+      ;;
+    --effort)
+      effort="${2:-}"
+      shift 2
+      ;;
+    --max)
+      max_iterations="${2:-}"
+      shift 2
+      ;;
+    --codex)
+      codex_bin="${2:-}"
+      shift 2
+      ;;
+    --sandbox)
+      main_sandbox="${2:-}"
+      shift 2
+      ;;
+    --caffeinate)
+      caffeinate_enabled=true
+      shift
+      ;;
+    --show-next)
+      show_next=true
+      shift
+      ;;
+    --dangerously-bypass-approvals-and-sandbox)
+      bypass_approvals_and_sandbox=true
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "$plan" ]]; then
+  echo "--plan is required" >&2
+  usage >&2
+  exit 2
+fi
+
+case "$effort" in
+  ""|low|medium|high|xhigh) ;;
+  *)
+    echo "--effort must be one of: low, medium, high, xhigh" >&2
+    exit 2
+    ;;
+esac
+
+case "$main_sandbox" in
+  read-only|workspace-write|danger-full-access) ;;
+  *)
+    echo "--sandbox must be one of: read-only, workspace-write, danger-full-access" >&2
+    exit 2
+    ;;
+esac
+
+if ! [[ "$max_iterations" =~ ^[1-9][0-9]*$ ]]; then
+  echo "--max must be a positive integer" >&2
+  exit 2
+fi
+
+if ! command -v "$codex_bin" >/dev/null 2>&1; then
+  echo "Codex binary not found: $codex_bin" >&2
+  exit 127
+fi
+
+git_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ -z "$git_root" ]]; then
+  echo "exec-plan must be run inside a git repository" >&2
+  exit 128
+fi
+cd "$git_root"
+
+initial_status="$(git status --porcelain)"
+if [[ -n "$initial_status" ]]; then
+  echo "exec-plan requires a clean worktree before starting." >&2
+  echo "Commit, stash, or remove existing changes first:" >&2
+  git status --short >&2
+  exit 3
+fi
+
+if [[ "$caffeinate_enabled" == true ]] && ! command -v caffeinate >/dev/null 2>&1; then
+  echo "--caffeinate was requested, but caffeinate was not found." >&2
+  exit 127
+fi
+
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+preserve_tmp_and_exit() {
+  local status="$1"
+
+  echo "Temporary files preserved in: $tmp_dir" >&2
+  echo "To continue the most recent Codex exec session manually, try:" >&2
+  echo "  $codex_bin exec resume --last \"Continue from the saved failure and return the required final status line.\"" >&2
+  trap - EXIT
+  exit "$status"
+}
+
+file_size_bytes() {
+  wc -c <"$1" | tr -d '[:space:]'
+}
+
+run_codex_hidden() {
+  local prompt_file="$1"
+  local output_file="$2"
+  local last_message_file="$3"
+  local pid size last_size updates codex_status
+
+  : >"$output_file"
+  : >"$last_message_file"
+  "$codex_bin" "${codex_args[@]}" exec --output-last-message "$last_message_file" - <"$prompt_file" >"$output_file" 2>&1 &
+  pid="$!"
+  last_size=0
+  updates=0
+
+  printf 'Codex running; hidden output chunks: 0'
+
+  while kill -0 "$pid" 2>/dev/null; do
+    size="$(file_size_bytes "$output_file")"
+    if [[ "$size" -gt "$last_size" ]]; then
+      updates=$((updates + 1))
+      last_size="$size"
+      printf '\r\033[KCodex running; hidden output chunks: %d' "$updates"
+    fi
+    sleep 1
+  done
+
+  wait "$pid"
+  codex_status="$?"
+
+  size="$(file_size_bytes "$output_file")"
+  if [[ "$size" -gt "$last_size" ]]; then
+    updates=$((updates + 1))
+  fi
+
+  printf '\r\033[KCodex finished; hidden output chunks: %d\n' "$updates"
+  return "$codex_status"
+}
+
+read_next_milestone() {
+  local prompt_file="$1"
+  local output_file="$2"
+  local last_message_file="$3"
+  local value_file="$4"
+  local codex_status line_count next_milestone
+
+  : >"$output_file"
+  : >"$last_message_file"
+  : >"$value_file"
+
+  set +e
+  "$codex_bin" "${codex_read_args[@]}" exec --output-last-message "$last_message_file" - <"$prompt_file" >"$output_file" 2>&1
+  codex_status="$?"
+  set -e
+
+  if [[ "$codex_status" -ne 0 ]]; then
+    echo "Codex milestone lookup exited with status $codex_status" >&2
+    echo "Codex output was saved to: $output_file" >&2
+    preserve_tmp_and_exit "$codex_status"
+  fi
+
+  if [[ -n "$(git status --porcelain)" ]]; then
+    echo "Codex milestone lookup changed the worktree:" >&2
+    git status --short >&2
+    echo "Codex output was saved to: $output_file" >&2
+    echo "Codex final message was saved to: $last_message_file" >&2
+    preserve_tmp_and_exit 9
+  fi
+
+  line_count="$(grep -c '^PLAN_LOOP_NEXT_MILESTONE=' "$last_message_file" || true)"
+  if [[ "$line_count" -ne 1 ]]; then
+    echo "Expected exactly one PLAN_LOOP_NEXT_MILESTONE line, found $line_count." >&2
+    echo "Codex output was saved to: $output_file" >&2
+    echo "Codex final message was saved to: $last_message_file" >&2
+    preserve_tmp_and_exit 10
+  fi
+
+  next_milestone="$(grep -m 1 '^PLAN_LOOP_NEXT_MILESTONE=' "$last_message_file" | sed 's/^PLAN_LOOP_NEXT_MILESTONE=//')"
+  if [[ -z "$next_milestone" ]]; then
+    echo "PLAN_LOOP_NEXT_MILESTONE was empty." >&2
+    echo "Codex output was saved to: $output_file" >&2
+    echo "Codex final message was saved to: $last_message_file" >&2
+    preserve_tmp_and_exit 10
+  fi
+
+  printf '%s\n' "$next_milestone" >"$value_file"
+}
+
+count_plan_milestones() {
+  local plan_source="$1"
+  local count
+
+  if [[ -f "$plan_source" ]]; then
+    count="$(grep -Ec '^##[[:space:]]+Milestone[[:space:]]+[0-9]+' "$plan_source" || true)"
+  else
+    count="$(printf '%s\n' "$plan_source" | grep -Ec '^##[[:space:]]+Milestone[[:space:]]+[0-9]+' || true)"
+  fi
+
+  printf '%s\n' "${count:-0}"
+}
+
+format_milestone_banner() {
+  local milestone="$1"
+  local total="$2"
+  local milestone_pattern='^Milestone[[:space:]]+([0-9]+):(.*)$'
+
+  if [[ "$milestone" =~ $milestone_pattern && "$total" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Milestone %s of %s:%s\n' "${BASH_REMATCH[1]}" "$total" "${BASH_REMATCH[2]}"
+    return
+  fi
+
+  printf '%s\n' "$milestone"
+}
+
+codex_read_args=(--ephemeral --sandbox read-only -c 'model_reasoning_effort="low"')
+if [[ "$bypass_approvals_and_sandbox" == true ]]; then
+  codex_args=(--dangerously-bypass-approvals-and-sandbox)
+else
+  codex_args=(--sandbox "$main_sandbox")
+fi
+if [[ -n "$effort" ]]; then
+  codex_args=(-c "model_reasoning_effort=\"$effort\"" "${codex_args[@]}")
+fi
+
+plan_label="$plan"
+if [[ -f "$invocation_dir/$plan" ]]; then
+  plan="$(realpath "$invocation_dir/$plan")"
+  plan_label="$plan"
+elif [[ -f "$plan" ]]; then
+  plan="$(realpath "$plan")"
+  plan_label="$plan"
+fi
+milestone_total="$(count_plan_milestones "$plan")"
+
+echo "Plan: $plan_label"
+echo "Max iterations: $max_iterations"
+if [[ -n "$effort" ]]; then
+  echo "Effort: $effort"
+fi
+if [[ "$bypass_approvals_and_sandbox" == true ]]; then
+  echo "Sandbox: bypassed"
+else
+  echo "Sandbox: $main_sandbox"
+fi
+if [[ "$caffeinate_enabled" == true ]]; then
+  caffeinate -dimsu -w "$$" >/dev/null 2>&1 &
+  echo "Caffeinate: enabled"
+fi
+echo
+
+for ((iteration = 1; iteration <= max_iterations; iteration++)); do
+  output_file="$tmp_dir/output-$iteration.txt"
+  last_message_file="$tmp_dir/last-message-$iteration.txt"
+  prompt_file="$tmp_dir/prompt-$iteration.md"
+  next_milestone_output_file="$tmp_dir/next-milestone-output-$iteration.txt"
+  next_milestone_message_file="$tmp_dir/next-milestone-message-$iteration.txt"
+  next_milestone_prompt_file="$tmp_dir/next-milestone-prompt-$iteration.md"
+  next_milestone_value_file="$tmp_dir/next-milestone-value-$iteration.txt"
+  before_head="$(git rev-parse --verify HEAD 2>/dev/null || true)"
+
+  cat >"$next_milestone_prompt_file" <<PROMPT
+Read the plan below and identify the next milestone to work on.
+
+Plan:
+$plan
+
+Instructions:
+- Do not edit files.
+- Do not run checks.
+- Do not commit.
+- If --plan is a file path, read that file.
+- Prefer an existing "Status: In progress" milestone if one exists.
+- Otherwise choose the first milestone whose status is not "Status: Done".
+- If every milestone is done, return done.
+- Use the exact milestone heading text without leading markdown hashes. For example, if the heading is "## Milestone 1: Preview Runtime Bridge", return "Milestone 1: Preview Runtime Bridge".
+- Your final response must include exactly one line in this exact format, with the actual milestone heading:
+  PLAN_LOOP_NEXT_MILESTONE=Milestone 1: Preview Runtime Bridge
+- Or, if every milestone is done:
+  PLAN_LOOP_NEXT_MILESTONE=done
+PROMPT
+
+  echo "Reading next milestone..."
+  read_next_milestone "$next_milestone_prompt_file" "$next_milestone_output_file" "$next_milestone_message_file" "$next_milestone_value_file"
+  next_milestone="$(cat "$next_milestone_value_file")"
+
+  if [[ "$next_milestone" == "done" ]]; then
+    echo
+    echo "Plan complete."
+    exit 0
+  fi
+
+  milestone_banner="$(format_milestone_banner "$next_milestone" "$milestone_total")"
+
+  if [[ "$show_next" == true ]]; then
+    echo "$milestone_banner"
+    exit 0
+  fi
+
+  cat >"$prompt_file" <<PROMPT
+Start working on the next milestone in the plan below and update the status when done.
+
+Plan:
+$plan
+
+Loop iteration: $iteration of $max_iterations
+
+Instructions:
+- Work on exactly one next unfinished milestone unless the plan is already complete.
+- If --plan is a file path, read and update that file's milestone status directly.
+- If --plan is inline text, use it as the source of truth and report the updated status in your final response.
+- For file-backed plans with milestone status lines, update exactly one next milestone from "Status: Not started" to "Status: In progress" before coding, then to "Status: Done" after completing it.
+- Leave future milestone status lines unchanged.
+- Run the relevant checks for the milestone.
+- When a milestone is completed, create a git commit for that milestone.
+- Do not amend or rewrite existing commits.
+- Do not include unrelated pre-existing worktree changes in the commit.
+- If there are no unfinished milestones, do not make changes or commits.
+- When a milestone is completed, include one concise summary line, no longer than 160 characters, in this exact format:
+  PLAN_LOOP_SUMMARY=summary text
+- Your final response must include exactly one of these lines:
+  PLAN_LOOP_STATUS=milestone_done
+  PLAN_LOOP_STATUS=done
+PROMPT
+
+  echo "=== $milestone_banner ==="
+  set +e
+  run_codex_hidden "$prompt_file" "$output_file" "$last_message_file"
+  codex_status="$?"
+  set -e
+
+  if [[ "$codex_status" -ne 0 ]]; then
+    echo "Codex exited with status $codex_status" >&2
+    echo "Codex output was saved to: $output_file" >&2
+    preserve_tmp_and_exit "$codex_status"
+  fi
+
+  milestone_count="$(grep -cx 'PLAN_LOOP_STATUS=milestone_done' "$last_message_file" || true)"
+  done_count="$(grep -cx 'PLAN_LOOP_STATUS=done' "$last_message_file" || true)"
+  status_count=$((milestone_count + done_count))
+
+  if [[ "$status_count" -ne 1 ]]; then
+    echo "Expected exactly one PLAN_LOOP_STATUS line, found $status_count." >&2
+    echo "Codex output was saved to: $output_file" >&2
+    echo "Codex final message was saved to: $last_message_file" >&2
+    echo "Stopping so the loop does not continue ambiguously." >&2
+    preserve_tmp_and_exit 4
+  fi
+
+  if [[ "$done_count" -eq 1 ]]; then
+    if [[ -n "$(git status --porcelain)" ]]; then
+      echo "Codex reported the plan is complete, but uncommitted changes remain:" >&2
+      git status --short >&2
+      echo "Codex output was saved to: $output_file" >&2
+      echo "Codex final message was saved to: $last_message_file" >&2
+      preserve_tmp_and_exit 8
+    fi
+    echo
+    echo "Plan complete."
+    exit 0
+  fi
+
+  summary_count="$(grep -c '^PLAN_LOOP_SUMMARY=' "$last_message_file" || true)"
+  if [[ "$summary_count" -ne 1 ]]; then
+    echo "Expected exactly one PLAN_LOOP_SUMMARY line for the completed milestone, found $summary_count." >&2
+    echo "Codex output was saved to: $output_file" >&2
+    echo "Codex final message was saved to: $last_message_file" >&2
+    echo "Stopping so the loop does not continue without useful progress output." >&2
+    preserve_tmp_and_exit 7
+  fi
+
+  after_head="$(git rev-parse --verify HEAD 2>/dev/null || true)"
+  if [[ "$before_head" == "$after_head" ]]; then
+    echo "Codex reported a completed milestone, but HEAD did not change." >&2
+    echo "Codex output was saved to: $output_file" >&2
+    echo "Codex final message was saved to: $last_message_file" >&2
+    echo "Stopping because each completed milestone must be committed." >&2
+    preserve_tmp_and_exit 6
+  fi
+
+  if [[ -n "$(git status --porcelain)" ]]; then
+    echo "Codex completed and committed a milestone, but uncommitted changes remain:" >&2
+    git status --short >&2
+    echo "Codex output was saved to: $output_file" >&2
+    echo "Codex final message was saved to: $last_message_file" >&2
+    echo "Stopping so the next iteration does not inherit partial work." >&2
+    preserve_tmp_and_exit 8
+  fi
+
+  commit_subject="$(git log -1 --pretty=%s)"
+  summary="$(grep -m 1 '^PLAN_LOOP_SUMMARY=' "$last_message_file" | sed 's/^PLAN_LOOP_SUMMARY=//')"
+  echo "Summary: $summary"
+  echo "Milestone completed and committed: $(git rev-parse --short HEAD) $commit_subject"
+  echo
+done
+
+echo "Reached max iterations ($max_iterations) before Codex reported done." >&2
+exit 5
+
