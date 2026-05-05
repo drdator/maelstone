@@ -3,7 +3,11 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: exec-plan --plan PLAN [--effort low|medium|high|xhigh] [--fast] [options]
+Usage:
+  maelstone grind --plan PLAN [--effort low|medium|high|xhigh] [--fast] [options]
+
+Commands:
+  grind                Work through the next unfinished milestone.
 
 Runs Codex in a loop. Each iteration asks Codex to work on the next unfinished
 milestone in the provided plan, update the plan status, and commit the completed
@@ -27,6 +31,26 @@ max_iterations=50
 codex_bin="${CODEX_BIN:-codex}"
 caffeinate_enabled=false
 fast_enabled=false
+
+if [[ $# -eq 0 ]]; then
+  usage >&2
+  exit 2
+fi
+
+case "$1" in
+  grind)
+    shift
+    ;;
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  *)
+    echo "Unknown command: $1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -91,20 +115,20 @@ if ! command -v "$codex_bin" >/dev/null 2>&1; then
 fi
 
 if ! command -v jq >/dev/null 2>&1; then
-  echo "jq not found; exec-plan needs jq to summarize codex exec --json events." >&2
+  echo "jq not found; maelstone grind needs jq to summarize codex exec --json events." >&2
   exit 127
 fi
 
 git_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
 if [[ -z "$git_root" ]]; then
-  echo "exec-plan must be run inside a git repository" >&2
+  echo "maelstone grind must be run inside a git repository" >&2
   exit 128
 fi
 cd "$git_root"
 
 initial_status="$(git status --porcelain)"
 if [[ -n "$initial_status" ]]; then
-  echo "exec-plan requires a clean worktree before starting." >&2
+  echo "maelstone grind requires a clean worktree before starting." >&2
   echo "Commit, stash, or remove existing changes first:" >&2
   git status --short >&2
   exit 3
