@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: exec-plan --plan PLAN [--effort low|medium|high|xhigh] [options]
+Usage: exec-plan --plan PLAN [--effort low|medium|high|xhigh] [--fast] [options]
 
 Runs Codex in a loop. Each iteration asks Codex to work on the next unfinished
 milestone in the provided plan, update the plan status, and commit the completed
@@ -12,15 +12,10 @@ milestone. The loop stops when Codex reports that the plan is done.
 Options:
   --plan PLAN           Required. Plan file path or inline plan text.
   --effort EFFORT       Optional Codex reasoning effort: low, medium, high, xhigh.
+  --fast                Use Codex fast service tier.
   --max N               Max iterations. Default: 50.
   --codex BIN           Codex binary. Default: codex.
-  --sandbox MODE        Main-work sandbox: read-only, workspace-write, danger-full-access.
-                        Default: workspace-write.
   --caffeinate          Prevent system sleep while the loop is running (macOS).
-  --show-next           Print the next milestone and exit without doing work.
-  --dangerously-bypass-approvals-and-sandbox
-                        Pass Codex's documented bypass flag for externally
-                        sandboxed unattended runs.
   -h, --help            Show this help.
 USAGE
 }
@@ -31,9 +26,7 @@ effort=""
 max_iterations=50
 codex_bin="${CODEX_BIN:-codex}"
 caffeinate_enabled=false
-show_next=false
-main_sandbox="workspace-write"
-bypass_approvals_and_sandbox=false
+fast_enabled=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -45,6 +38,10 @@ while [[ $# -gt 0 ]]; do
       effort="${2:-}"
       shift 2
       ;;
+    --fast)
+      fast_enabled=true
+      shift
+      ;;
     --max)
       max_iterations="${2:-}"
       shift 2
@@ -53,20 +50,8 @@ while [[ $# -gt 0 ]]; do
       codex_bin="${2:-}"
       shift 2
       ;;
-    --sandbox)
-      main_sandbox="${2:-}"
-      shift 2
-      ;;
     --caffeinate)
       caffeinate_enabled=true
-      shift
-      ;;
-    --show-next)
-      show_next=true
-      shift
-      ;;
-    --dangerously-bypass-approvals-and-sandbox)
-      bypass_approvals_and_sandbox=true
       shift
       ;;
     -h|--help)
@@ -95,14 +80,6 @@ case "$effort" in
     ;;
 esac
 
-case "$main_sandbox" in
-  read-only|workspace-write|danger-full-access) ;;
-  *)
-    echo "--sandbox must be one of: read-only, workspace-write, danger-full-access" >&2
-    exit 2
-    ;;
-esac
-
 if ! [[ "$max_iterations" =~ ^[1-9][0-9]*$ ]]; then
   echo "--max must be a positive integer" >&2
   exit 2
@@ -110,6 +87,11 @@ fi
 
 if ! command -v "$codex_bin" >/dev/null 2>&1; then
   echo "Codex binary not found: $codex_bin" >&2
+  exit 127
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "jq not found; exec-plan needs jq to summarize codex exec --json events." >&2
   exit 127
 fi
 
@@ -136,54 +118,318 @@ fi
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
-preserve_tmp_and_exit() {
-  local status="$1"
+parse_codex_event() {
+  local json_line="$1"
 
-  echo "Temporary files preserved in: $tmp_dir" >&2
-  echo "To continue the most recent Codex exec session manually, try:" >&2
-  echo "  $codex_bin exec resume --last \"Continue from the saved failure and return the required final status line.\"" >&2
-  trap - EXIT
-  exit "$status"
+  jq -r '
+    def clean($value):
+      ($value // "" | tostring | gsub("[\r\n\t]+"; " ") | gsub("  +"; " ") | gsub("^ +| +$"; ""));
+    def maybe_number($value):
+      if ($value // null) == null then "" else ($value | tostring) end;
+    def error_text:
+      .message // (if (.error? | type) == "object" then .error.message else .error? end) // "";
+
+    [
+      (.type // ""),
+      (.item.type // ""),
+      clean(.item.id),
+      clean(.item.command),
+      maybe_number(.item.exit_code?),
+      maybe_number(.usage.output_tokens?),
+      clean(error_text),
+      clean(.item.path // .item.file_path // .item.file // .item.name),
+      clean(.item.tool_name // .item.name // .item.server_name),
+      clean(.item.query // .item.text)
+    ] | join("\u001f")
+  ' <<<"$json_line" 2>/dev/null || true
 }
 
-file_size_bytes() {
-  wc -c <"$1" | tr -d '[:space:]'
+shorten_text() {
+  local text="$1"
+  local max="${2:-120}"
+
+  if [[ "${#text}" -gt "$max" ]]; then
+    printf '%s...' "${text:0:$((max - 3))}"
+  else
+    printf '%s' "$text"
+  fi
+}
+
+strip_shell_wrapper() {
+  local cmd="$1"
+  local first last
+
+  cmd="$(printf '%s\n' "$cmd" | sed -E 's/[[:space:]]+/ /g; s/^ +//; s/ +$//; s#^(/[^ ]+/)?(zsh|bash|sh) -l?c ##')"
+
+  if [[ "${#cmd}" -ge 2 ]]; then
+    first="${cmd:0:1}"
+    last="${cmd:$((${#cmd} - 1)):1}"
+    if [[ "$first" == "$last" && ( "$first" == "\"" || "$first" == "'" ) ]]; then
+      cmd="${cmd:1:$((${#cmd} - 2))}"
+    fi
+  fi
+
+  cmd="${cmd//\\\"/\"}"
+
+  printf '%s' "$cmd"
+}
+
+last_command_arg() {
+  local cmd="$1"
+  local arg
+
+  arg="${cmd##* }"
+  arg="${arg#\"}"
+  arg="${arg%\"}"
+  arg="${arg#\'}"
+  arg="${arg%\'}"
+  printf '%s' "$arg"
+}
+
+classify_command() {
+  local raw_command="$1"
+  local cmd path commit_pattern commit_single_pattern commit_subject
+
+  classified_command="$(strip_shell_wrapper "$raw_command")"
+  classified_completion=""
+  cmd="$classified_command"
+
+  case "$cmd" in
+    bun\ run\ typecheck*|bun\ run\ lint*|bun\ run\ test*|bun\ run\ --cwd\ backend\ test*|bun\ test*|npm\ test*|pnpm\ test*|yarn\ test*|vitest*|tsc*|eslint*|stylelint*)
+      classified_message="Check: $(shorten_text "$cmd")"
+      classified_completion="check"
+      ;;
+    git\ status\ --short\ --branch*)
+      classified_message="Git: checked branch status"
+      ;;
+    git\ status*)
+      classified_message="Git: checked status"
+      ;;
+    git\ add*)
+      classified_message="Git: staged files"
+      ;;
+    git\ commit*)
+      commit_subject=""
+      commit_pattern='-m[[:space:]]+"([^"]+)"'
+      commit_single_pattern="-m[[:space:]]+'([^']+)'"
+      if [[ "$cmd" =~ $commit_pattern ]]; then
+        commit_subject="${BASH_REMATCH[1]}"
+      elif [[ "$cmd" =~ $commit_single_pattern ]]; then
+        commit_subject="${BASH_REMATCH[1]}"
+      fi
+      if [[ -n "$commit_subject" ]]; then
+        classified_message="Git: commit $commit_subject"
+      else
+        classified_message="Git: commit"
+      fi
+      ;;
+    git\ diff\ --cached\ --stat*)
+      classified_message="Git: reviewed staged diff stat"
+      ;;
+    git\ diff\ --stat*)
+      classified_message="Git: reviewed diff stat"
+      ;;
+    git\ diff*)
+      classified_message="Git: reviewed diff"
+      ;;
+    git\ log*|git\ rev-parse*)
+      classified_message="Git: read commit info"
+      ;;
+    git\ *)
+      classified_message="Git: $(shorten_text "$cmd")"
+      ;;
+    sed\ -n*|cat\ *|nl\ *|head\ *|tail\ *)
+      path="$(last_command_arg "$cmd")"
+      if [[ -n "$path" && "$path" != -* ]]; then
+        classified_message="Read: $(shorten_text "$path")"
+      else
+        classified_message="Read: $(shorten_text "$cmd")"
+      fi
+      ;;
+    rg\ *|grep\ *|find\ *)
+      classified_message="Search: $(shorten_text "$cmd")"
+      ;;
+    *)
+      classified_message="Run: $(shorten_text "$cmd")"
+      ;;
+  esac
+}
+
+lookup_command_record() {
+  local command_map_file="$1"
+  local item_id="$2"
+
+  awk -F '\t' -v id="$item_id" '$1 == id { record = $0 } END { print record }' "$command_map_file"
+}
+
+format_progress_id() {
+  local milestone_number="$1"
+  local task_number="$2"
+
+  if [[ "$milestone_number" =~ ^[0-9]+$ ]]; then
+    printf 'M%02dT%03d' "$milestone_number" "$task_number"
+  else
+    printf 'M??T%03d' "$task_number"
+  fi
+}
+
+print_progress_event() {
+  local milestone_number="$1"
+  local task_number="$2"
+  local message="$3"
+
+  printf '[%s] %s\n' "$(format_progress_id "$milestone_number" "$task_number")" "$message"
 }
 
 run_codex_hidden() {
   local prompt_file="$1"
   local output_file="$2"
   local last_message_file="$3"
-  local pid size last_size updates codex_status
+  local milestone_number="$4"
+  local stderr_file event_pipe command_map_file pid json_line event_record codex_status
+  local event_type item_type item_id command exit_code output_tokens error_message item_path item_tool item_query
+  local progress_message event_count shown_count command_record stored_id stored_command stored_completion
 
   : >"$output_file"
   : >"$last_message_file"
-  "$codex_bin" "${codex_args[@]}" exec --output-last-message "$last_message_file" - <"$prompt_file" >"$output_file" 2>&1 &
+  stderr_file="$output_file.stderr"
+  event_pipe="$tmp_dir/codex-events-$RANDOM"
+  command_map_file="$tmp_dir/codex-commands-$RANDOM.tsv"
+  : >"$stderr_file"
+  : >"$command_map_file"
+  mkfifo "$event_pipe"
+
+  "$codex_bin" "${codex_args[@]}" exec --json --output-last-message "$last_message_file" "$(cat "$prompt_file")" >"$event_pipe" 2>"$stderr_file" &
   pid="$!"
-  last_size=0
-  updates=0
+  event_count=0
+  shown_count=0
 
-  printf 'Codex running; hidden output chunks: 0'
+  printf 'Working: waiting for Codex events...\n'
 
-  while kill -0 "$pid" 2>/dev/null; do
-    size="$(file_size_bytes "$output_file")"
-    if [[ "$size" -gt "$last_size" ]]; then
-      updates=$((updates + 1))
-      last_size="$size"
-      printf '\r\033[KCodex running; hidden output chunks: %d' "$updates"
+  while IFS= read -r json_line; do
+    printf '%s\n' "$json_line" >>"$output_file"
+    event_record="$(parse_codex_event "$json_line")"
+    if [[ -z "$event_record" ]]; then
+      continue
     fi
-    sleep 1
-  done
 
-  wait "$pid"
-  codex_status="$?"
+    IFS=$'\037' read -r event_type item_type item_id command exit_code output_tokens error_message item_path item_tool item_query <<EOF
+$event_record
+EOF
 
-  size="$(file_size_bytes "$output_file")"
-  if [[ "$size" -gt "$last_size" ]]; then
-    updates=$((updates + 1))
+    progress_message=""
+
+    if [[ "$event_type" == "turn.started" ]]; then
+      progress_message="Started Codex turn"
+    elif [[ "$event_type" == "turn.completed" ]]; then
+      if [[ -n "$output_tokens" ]]; then
+        progress_message="Turn complete: $output_tokens output tokens"
+      else
+        progress_message="Turn complete"
+      fi
+    elif [[ "$event_type" == "turn.failed" ]]; then
+      progress_message="Turn failed"
+    elif [[ "$event_type" == "error" ]]; then
+      if [[ -n "$error_message" ]]; then
+        progress_message="Error: $(shorten_text "$error_message")"
+      else
+        progress_message="Error: Codex reported an error"
+      fi
+    elif [[ "$event_type" == "item.started" ]]; then
+      if [[ "$item_type" == "reasoning" ]]; then
+        progress_message="Thinking through the change"
+      elif [[ "$item_type" == "command_execution" ]]; then
+        classify_command "$command"
+        progress_message="$classified_message"
+        if [[ -n "$item_id" ]]; then
+          printf '%s\t%s\t%s\n' "$item_id" "$classified_command" "$classified_completion" >>"$command_map_file"
+        fi
+      elif [[ "$item_type" == "mcp_tool_call" ]]; then
+        if [[ -n "$item_tool" ]]; then
+          progress_message="Tool: $(shorten_text "$item_tool")"
+        else
+          progress_message="Tool: MCP call"
+        fi
+      elif [[ "$item_type" == "web_search" ]]; then
+        if [[ -n "$item_query" ]]; then
+          progress_message="Web: $(shorten_text "$item_query")"
+        else
+          progress_message="Web: search"
+        fi
+      elif [[ "$item_type" == "plan_update" ]]; then
+        progress_message="Plan: updating"
+      elif [[ "$item_type" == "file_change" ]]; then
+        if [[ -n "$item_path" ]]; then
+          progress_message="Edit: $(shorten_text "$item_path")"
+        else
+          progress_message="Edit: files changed"
+        fi
+      elif [[ "$item_type" == "agent_message" ]]; then
+        progress_message="Writing final update"
+      fi
+    elif [[ "$event_type" == "item.completed" ]]; then
+      if [[ "$item_type" == "command_execution" && -n "$exit_code" ]]; then
+        event_count=$((event_count + 1))
+
+        if [[ -n "$command" ]]; then
+          classify_command "$command"
+        else
+          command_record="$(lookup_command_record "$command_map_file" "$item_id")"
+          if [[ -n "$command_record" ]]; then
+            IFS=$'\t' read -r stored_id stored_command stored_completion <<EOF
+$command_record
+EOF
+            classified_command="$stored_command"
+            classified_completion="$stored_completion"
+          else
+            classified_command="command"
+            classified_completion=""
+          fi
+        fi
+
+        if [[ "$exit_code" -ne 0 ]]; then
+          progress_message="Failed: $(shorten_text "$classified_command" 100) exited $exit_code"
+        elif [[ "$classified_completion" == "check" ]]; then
+          progress_message="Passed: $(shorten_text "$classified_command" 100)"
+        fi
+
+        if [[ -n "$progress_message" ]]; then
+          shown_count=$((shown_count + 1))
+          print_progress_event "$milestone_number" "$shown_count" "$progress_message"
+        fi
+        continue
+      elif [[ "$item_type" == "plan_update" ]]; then
+        progress_message="Plan: updated"
+      fi
+    fi
+
+    if [[ -n "$progress_message" ]]; then
+      event_count=$((event_count + 1))
+      shown_count=$((shown_count + 1))
+      print_progress_event "$milestone_number" "$shown_count" "$progress_message"
+    fi
+  done <"$event_pipe"
+
+  if wait "$pid"; then
+    codex_status=0
+  else
+    codex_status="$?"
+  fi
+  rm -f "$event_pipe"
+  rm -f "$command_map_file"
+
+  if [[ -s "$stderr_file" ]]; then
+    {
+      printf '\n--- stderr ---\n'
+      sed 's/\r$//' "$stderr_file"
+    } >>"$output_file"
   fi
 
-  printf '\r\033[KCodex finished; hidden output chunks: %d\n' "$updates"
+  if [[ "$codex_status" -eq 0 ]]; then
+    printf 'Codex finished (%d events, %d logged).\n' "$event_count" "$shown_count"
+  else
+    printf 'Codex exited with status %s (%d events, %d logged).\n' "$codex_status" "$event_count" "$shown_count"
+  fi
   return "$codex_status"
 }
 
@@ -192,21 +438,24 @@ read_next_milestone() {
   local output_file="$2"
   local last_message_file="$3"
   local value_file="$4"
-  local codex_status line_count next_milestone
+  local summary_file="$5"
+  local codex_status line_count next_milestone summary_count milestone_summary
 
   : >"$output_file"
   : >"$last_message_file"
   : >"$value_file"
+  : >"$summary_file"
 
   set +e
-  "$codex_bin" "${codex_read_args[@]}" exec --output-last-message "$last_message_file" - <"$prompt_file" >"$output_file" 2>&1
+  "$codex_bin" "${codex_read_args[@]}" exec --output-last-message "$last_message_file" "$(cat "$prompt_file")" >"$output_file" 2>&1
   codex_status="$?"
   set -e
 
   if [[ "$codex_status" -ne 0 ]]; then
     echo "Codex milestone lookup exited with status $codex_status" >&2
     echo "Codex output was saved to: $output_file" >&2
-    preserve_tmp_and_exit "$codex_status"
+    trap - EXIT
+    exit "$codex_status"
   fi
 
   if [[ -n "$(git status --porcelain)" ]]; then
@@ -214,7 +463,8 @@ read_next_milestone() {
     git status --short >&2
     echo "Codex output was saved to: $output_file" >&2
     echo "Codex final message was saved to: $last_message_file" >&2
-    preserve_tmp_and_exit 9
+    trap - EXIT
+    exit 9
   fi
 
   line_count="$(grep -c '^PLAN_LOOP_NEXT_MILESTONE=' "$last_message_file" || true)"
@@ -222,7 +472,8 @@ read_next_milestone() {
     echo "Expected exactly one PLAN_LOOP_NEXT_MILESTONE line, found $line_count." >&2
     echo "Codex output was saved to: $output_file" >&2
     echo "Codex final message was saved to: $last_message_file" >&2
-    preserve_tmp_and_exit 10
+    trap - EXIT
+    exit 10
   fi
 
   next_milestone="$(grep -m 1 '^PLAN_LOOP_NEXT_MILESTONE=' "$last_message_file" | sed 's/^PLAN_LOOP_NEXT_MILESTONE=//')"
@@ -230,10 +481,33 @@ read_next_milestone() {
     echo "PLAN_LOOP_NEXT_MILESTONE was empty." >&2
     echo "Codex output was saved to: $output_file" >&2
     echo "Codex final message was saved to: $last_message_file" >&2
-    preserve_tmp_and_exit 10
+    trap - EXIT
+    exit 10
   fi
 
   printf '%s\n' "$next_milestone" >"$value_file"
+
+  if [[ "$next_milestone" != "done" ]]; then
+    summary_count="$(grep -c '^PLAN_LOOP_MILESTONE_SUMMARY=' "$last_message_file" || true)"
+    if [[ "$summary_count" -ne 1 ]]; then
+      echo "Expected exactly one PLAN_LOOP_MILESTONE_SUMMARY line, found $summary_count." >&2
+      echo "Codex output was saved to: $output_file" >&2
+      echo "Codex final message was saved to: $last_message_file" >&2
+      trap - EXIT
+      exit 10
+    fi
+
+    milestone_summary="$(grep -m 1 '^PLAN_LOOP_MILESTONE_SUMMARY=' "$last_message_file" | sed 's/^PLAN_LOOP_MILESTONE_SUMMARY=//')"
+    if [[ -z "$milestone_summary" ]]; then
+      echo "PLAN_LOOP_MILESTONE_SUMMARY was empty." >&2
+      echo "Codex output was saved to: $output_file" >&2
+      echo "Codex final message was saved to: $last_message_file" >&2
+      trap - EXIT
+      exit 10
+    fi
+
+    printf '%s\n' "$milestone_summary" >"$summary_file"
+  fi
 }
 
 count_plan_milestones() {
@@ -253,20 +527,38 @@ format_milestone_banner() {
   local milestone="$1"
   local total="$2"
   local milestone_pattern='^Milestone[[:space:]]+([0-9]+):(.*)$'
+  local milestone_number milestone_suffix
 
-  if [[ "$milestone" =~ $milestone_pattern && "$total" =~ ^[1-9][0-9]*$ ]]; then
-    printf 'Milestone %s of %s:%s\n' "${BASH_REMATCH[1]}" "$total" "${BASH_REMATCH[2]}"
-    return
+  if [[ "$milestone" =~ $milestone_pattern ]]; then
+    milestone_number="${BASH_REMATCH[1]}"
+    milestone_suffix="${BASH_REMATCH[2]}"
+
+    if [[ "$total" =~ ^[1-9][0-9]*$ ]]; then
+      printf 'Milestone %s of %s:%s\n' "$milestone_number" "$total" "$milestone_suffix"
+      return
+    fi
   fi
 
   printf '%s\n' "$milestone"
 }
 
-codex_read_args=(--ephemeral --sandbox read-only -c 'model_reasoning_effort="low"')
-if [[ "$bypass_approvals_and_sandbox" == true ]]; then
-  codex_args=(--dangerously-bypass-approvals-and-sandbox)
-else
-  codex_args=(--sandbox "$main_sandbox")
+extract_milestone_number() {
+  local milestone="$1"
+  local milestone_pattern='^Milestone[[:space:]]+([0-9]+):'
+
+  if [[ "$milestone" =~ $milestone_pattern ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return
+  fi
+
+  printf '0\n'
+}
+
+codex_read_args=(-c 'model_reasoning_effort="low"')
+codex_args=(--yolo)
+if [[ "$fast_enabled" == true ]]; then
+  codex_read_args=(-c 'service_tier="fast"' "${codex_read_args[@]}")
+  codex_args=(-c 'service_tier="fast"' "${codex_args[@]}")
 fi
 if [[ -n "$effort" ]]; then
   codex_args=(-c "model_reasoning_effort=\"$effort\"" "${codex_args[@]}")
@@ -287,10 +579,8 @@ echo "Max iterations: $max_iterations"
 if [[ -n "$effort" ]]; then
   echo "Effort: $effort"
 fi
-if [[ "$bypass_approvals_and_sandbox" == true ]]; then
-  echo "Sandbox: bypassed"
-else
-  echo "Sandbox: $main_sandbox"
+if [[ "$fast_enabled" == true ]]; then
+  echo "Fast mode: enabled"
 fi
 if [[ "$caffeinate_enabled" == true ]]; then
   caffeinate -dimsu -w "$$" >/dev/null 2>&1 &
@@ -306,6 +596,7 @@ for ((iteration = 1; iteration <= max_iterations; iteration++)); do
   next_milestone_message_file="$tmp_dir/next-milestone-message-$iteration.txt"
   next_milestone_prompt_file="$tmp_dir/next-milestone-prompt-$iteration.md"
   next_milestone_value_file="$tmp_dir/next-milestone-value-$iteration.txt"
+  next_milestone_summary_file="$tmp_dir/next-milestone-summary-$iteration.txt"
   before_head="$(git rev-parse --verify HEAD 2>/dev/null || true)"
 
   cat >"$next_milestone_prompt_file" <<PROMPT
@@ -325,26 +616,24 @@ Instructions:
 - Use the exact milestone heading text without leading markdown hashes. For example, if the heading is "## Milestone 1: Preview Runtime Bridge", return "Milestone 1: Preview Runtime Bridge".
 - Your final response must include exactly one line in this exact format, with the actual milestone heading:
   PLAN_LOOP_NEXT_MILESTONE=Milestone 1: Preview Runtime Bridge
+- If a milestone is selected, your final response must include exactly one short summary line, no longer than 160 characters:
+  PLAN_LOOP_MILESTONE_SUMMARY=summary of the work in this milestone
 - Or, if every milestone is done:
   PLAN_LOOP_NEXT_MILESTONE=done
 PROMPT
 
-  echo "Reading next milestone..."
-  read_next_milestone "$next_milestone_prompt_file" "$next_milestone_output_file" "$next_milestone_message_file" "$next_milestone_value_file"
+  echo "Parsing plan..."
+  read_next_milestone "$next_milestone_prompt_file" "$next_milestone_output_file" "$next_milestone_message_file" "$next_milestone_value_file" "$next_milestone_summary_file"
   next_milestone="$(cat "$next_milestone_value_file")"
+  next_milestone_summary="$(cat "$next_milestone_summary_file")"
 
   if [[ "$next_milestone" == "done" ]]; then
     echo
     echo "Plan complete."
     exit 0
   fi
-
   milestone_banner="$(format_milestone_banner "$next_milestone" "$milestone_total")"
-
-  if [[ "$show_next" == true ]]; then
-    echo "$milestone_banner"
-    exit 0
-  fi
+  milestone_number="$(extract_milestone_number "$next_milestone")"
 
   cat >"$prompt_file" <<PROMPT
 Start working on the next milestone in the plan below and update the status when done.
@@ -373,15 +662,17 @@ Instructions:
 PROMPT
 
   echo "=== $milestone_banner ==="
+  echo "Focus: $next_milestone_summary"
   set +e
-  run_codex_hidden "$prompt_file" "$output_file" "$last_message_file"
+  run_codex_hidden "$prompt_file" "$output_file" "$last_message_file" "$milestone_number"
   codex_status="$?"
   set -e
 
   if [[ "$codex_status" -ne 0 ]]; then
     echo "Codex exited with status $codex_status" >&2
     echo "Codex output was saved to: $output_file" >&2
-    preserve_tmp_and_exit "$codex_status"
+    trap - EXIT
+    exit "$codex_status"
   fi
 
   milestone_count="$(grep -cx 'PLAN_LOOP_STATUS=milestone_done' "$last_message_file" || true)"
@@ -393,7 +684,8 @@ PROMPT
     echo "Codex output was saved to: $output_file" >&2
     echo "Codex final message was saved to: $last_message_file" >&2
     echo "Stopping so the loop does not continue ambiguously." >&2
-    preserve_tmp_and_exit 4
+    trap - EXIT
+    exit 4
   fi
 
   if [[ "$done_count" -eq 1 ]]; then
@@ -402,7 +694,8 @@ PROMPT
       git status --short >&2
       echo "Codex output was saved to: $output_file" >&2
       echo "Codex final message was saved to: $last_message_file" >&2
-      preserve_tmp_and_exit 8
+      trap - EXIT
+      exit 8
     fi
     echo
     echo "Plan complete."
@@ -415,7 +708,8 @@ PROMPT
     echo "Codex output was saved to: $output_file" >&2
     echo "Codex final message was saved to: $last_message_file" >&2
     echo "Stopping so the loop does not continue without useful progress output." >&2
-    preserve_tmp_and_exit 7
+    trap - EXIT
+    exit 7
   fi
 
   after_head="$(git rev-parse --verify HEAD 2>/dev/null || true)"
@@ -424,7 +718,8 @@ PROMPT
     echo "Codex output was saved to: $output_file" >&2
     echo "Codex final message was saved to: $last_message_file" >&2
     echo "Stopping because each completed milestone must be committed." >&2
-    preserve_tmp_and_exit 6
+    trap - EXIT
+    exit 6
   fi
 
   if [[ -n "$(git status --porcelain)" ]]; then
@@ -433,7 +728,8 @@ PROMPT
     echo "Codex output was saved to: $output_file" >&2
     echo "Codex final message was saved to: $last_message_file" >&2
     echo "Stopping so the next iteration does not inherit partial work." >&2
-    preserve_tmp_and_exit 8
+    trap - EXIT
+    exit 8
   fi
 
   commit_subject="$(git log -1 --pretty=%s)"
@@ -445,4 +741,3 @@ done
 
 echo "Reached max iterations ($max_iterations) before Codex reported done." >&2
 exit 5
-

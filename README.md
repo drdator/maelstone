@@ -1,10 +1,12 @@
-# codex-plan-runner
+# Maelstone
 
-`codex-plan-runner` is a small shell wrapper around `codex exec` for working through a markdown plan one milestone at a time.
+Maelstone is a small shell wrapper around `codex exec` for walking a markdown plan through the storm, one milestone at a time.
 
 The installed command is `exec-plan`.
 
-It is intentionally plain:
+YOLO mode is a required mindset here, not a decorative option. Maelstone sends Codex into the dark with `--yolo`; the bargain is that every milestone must come back committed, accounted for, and with the worktree clean.
+
+It keeps the ritual plain:
 
 - reads a markdown plan
 - asks Codex which milestone is next
@@ -12,7 +14,7 @@ It is intentionally plain:
 - runs Codex on one milestone
 - expects Codex to update that milestone status
 - expects Codex to commit the completed milestone
-- stops if the worktree is dirty or progress is ambiguous
+- stops when the worktree gets dirty or progress turns ambiguous
 
 ## Install
 
@@ -23,6 +25,11 @@ ln -sf "$PWD/bin/exec-plan" "$HOME/.local/bin/exec-plan"
 ```
 
 Make sure `~/.local/bin` is on your `PATH`.
+
+Runtime requirements:
+
+- `codex`
+- `jq`
 
 ## Usage
 
@@ -36,22 +43,16 @@ Run only one milestone:
 exec-plan --plan docs/plans/my-plan.md --max 1
 ```
 
-Preview the next milestone without starting work:
+Use Codex's fast service tier:
 
 ```sh
-exec-plan --plan docs/plans/my-plan.md --show-next
+exec-plan --plan docs/plans/my-plan.md --fast
 ```
 
 Keep macOS awake while the loop runs:
 
 ```sh
 exec-plan --plan docs/plans/my-plan.md --caffeinate
-```
-
-For fully unattended runs in an already isolated environment:
-
-```sh
-exec-plan --plan docs/plans/my-plan.md --dangerously-bypass-approvals-and-sandbox
 ```
 
 ## Plan Format
@@ -76,15 +77,13 @@ See [examples/plan.md](examples/plan.md).
 
 ## Safety Model
 
-`exec-plan` requires a clean git worktree before it starts. After every completed milestone it verifies that:
+`exec-plan` requires a clean git worktree before it starts. It does not try to tame the whole storm at once; after every completed milestone it verifies that:
 
 - Codex reported exactly one final status
 - a new commit was created
 - no uncommitted changes remain
 
-The milestone lookup uses low reasoning effort, read-only sandboxing, and ephemeral Codex sessions.
-
-Main milestone work defaults to `--sandbox workspace-write`. Use `--dangerously-bypass-approvals-and-sandbox` only when you are running inside an environment that is already isolated.
+The milestone lookup uses low reasoning effort. Main milestone work runs Codex in unattended `--yolo` mode and streams `codex exec --json` events through `jq` to print concise progress updates while the machinery churns.
 
 ## Development
 
@@ -95,4 +94,3 @@ scripts/check
 ```
 
 This project has no package manager dependency.
-
